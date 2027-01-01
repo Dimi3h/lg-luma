@@ -364,13 +364,12 @@ impl<'a, S: System> Home<'a, S> {
                 if !self.exe_mounted(&config.app_dir) {
                     return Err("The Home bind mount did not take".into());
                 }
-                system::write(
+                system::write_public(
                     self.system,
                     format!("{MARKER}-target"),
                     format!("{}\n", self.id).as_bytes(),
-                    0o644,
                 )?;
-                system::write(self.system, MARKER, format!("{APP}\n").as_bytes(), 0o644)?;
+                system::write_public(self.system, MARKER, format!("{APP}\n").as_bytes())?;
                 steps.log("executable mounted");
             } else {
                 if !self.mounted() {
@@ -417,10 +416,18 @@ impl<'a, S: System> Home<'a, S> {
         }
         let staged = staged_manifest(&installed, &self.id);
         let path = format!("{STAGE}/appinfo.json");
+        // Files an earlier update left private (umask 077): the jailed tile reads the marker.
+        system::make_public(self.system, STAGE, 0o755)?;
+        for name in ["appinfo.json", ".luma-home"] {
+            let file = format!("{STAGE}/{name}");
+            if system::exists(self.system, &file) {
+                system::make_public(self.system, &file, 0o644)?;
+            }
+        }
         if system::json(self.system, &path).ok().as_ref() == Some(&staged) {
             return Ok(false);
         }
-        system::write_json(self.system, &path, &staged)?;
+        system::write_public(self.system, &path, &system::json_bytes(&staged)?)?;
         Ok(true)
     }
     /// Copies the installed app's `home.sh` and `luma-helper` over the state copies the boot
@@ -523,6 +530,7 @@ impl<'a, S: System> Home<'a, S> {
         self.close_normal()?;
         if method == "manifest" {
             system::mkdir(self.system, STAGE)?;
+            system::make_public(self.system, STAGE, 0o755)?;
             let mut links = vec![
                 "luma".to_owned(),
                 "assets".into(),
@@ -556,16 +564,15 @@ impl<'a, S: System> Home<'a, S> {
                 fs::rename(self.system.path(&tmp), self.system.path(&link))
                     .map_err(|e| e.to_string())?;
             }
-            system::write_json(
+            system::write_public(
                 self.system,
                 format!("{STAGE}/appinfo.json"),
-                &staged_manifest(&manifest, &self.id),
+                &system::json_bytes(&staged_manifest(&manifest, &self.id))?,
             )?;
-            system::write(
+            system::write_public(
                 self.system,
                 format!("{STAGE}/.luma-home"),
                 format!("{APP}\n").as_bytes(),
-                0o644,
             )?;
         }
         self.install_scripts(&app)?;
@@ -585,8 +592,8 @@ impl<'a, S: System> Home<'a, S> {
     }
 }
 /// Created by Luma when a relaunch did not reach the front; Luma then stays unregistered (SAM
-/// starts Home afresh per press). It is a latch for one boot at most: every apply (cold boot,
-/// update, enable) clears it, so registration is tried again.
+/// starts Home afresh per press). Luma tries again itself after a while; every apply (cold boot,
+/// update, enable) clears it too.
 pub const LIFECYCLE_OFF: &str = "/var/lib/luma-home/no-lifecycle";
 
 /// Luma's own manifest as the staged Home: LG Home's id, hidden and in the home category. The

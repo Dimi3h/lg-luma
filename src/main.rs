@@ -4,6 +4,7 @@ mod app_artwork;
 #[cfg_attr(not(target_arch = "arm"), allow(dead_code))]
 #[path = "app-subscription.rs"]
 mod app_subscription;
+mod background_close;
 mod branding;
 mod companion;
 mod damage;
@@ -215,12 +216,101 @@ struct Press {
     start: Instant,
     held: bool,
     pointer: bool,
+    /// Since when the pointer has been off every control during a pointer press.
+    pointer_gap: Option<Instant>,
+}
+
+impl Press {
+    const POINTER_GAP_GRACE: Duration = Duration::from_millis(150);
+
+    fn new(target: Target, pointer: bool) -> Self {
+        Self {
+            target,
+            start: Instant::now(),
+            held: false,
+            pointer,
+            pointer_gap: None,
+        }
+    }
+
+    fn gap_expired(&self, now: Instant) -> bool {
+        self.pointer_gap
+            .is_some_and(|start| now.duration_since(start) >= Self::POINTER_GAP_GRACE)
+    }
+
+    /// Whether the press survives this pointer motion: short gaps (Magic Remote jitter) do,
+    /// another control or a longer absence does not.
+    fn pointer_motion(&mut self, hovered: Option<&Target>, now: Instant) -> bool {
+        if !self.pointer {
+            return true;
+        }
+        if self.gap_expired(now) {
+            return false;
+        }
+        match hovered {
+            Some(target) if target == &self.target => self.pointer_gap = None,
+            Some(_) => return false,
+            None => {
+                self.pointer_gap.get_or_insert(now);
+            }
+        }
+        true
+    }
+
+    fn hold_ready(&self, now: Instant) -> bool {
+        !self.held
+            && self.pointer_gap.is_none()
+            && now.duration_since(self.start) >= self.hold_after()
+    }
+
+    /// Takes the press only if it came from the same device (pointer or OK).
+    fn release(press: &mut Option<Self>, pointer: bool) -> Option<Self> {
+        press.take_if(|press| press.pointer == pointer)
+    }
+
+    /// Remote OK holds after 600 ms. Magic Remote wheel clicks often last longer than that, so a
+    /// pointer press takes longer to become a hold.
+    fn hold_after(&self) -> Duration {
+        Duration::from_millis(if self.pointer { 1100 } else { 600 })
+    }
+}
+
+/// Keeps the pointer from taking the focus while Luma returns to the front: webOS reports the
+/// restored cursor position as a movement, and a Magic Remote can still be moving.
+#[derive(Default)]
+struct PointerMotion {
+    position: Option<(i32, i32)>,
+    suppress_until: Option<Instant>,
+}
+
+impl PointerMotion {
+    const GRACE: Duration = Duration::from_millis(750);
+
+    fn reset(&mut self, now: Instant) {
+        self.position = None;
+        self.suppress_until = Some(now + Self::GRACE);
+    }
+
+    /// Whether a movement to `position` may move the focus: only after the grace time, and only
+    /// away from a position seen before.
+    fn accept(&mut self, position: (i32, i32), now: Instant) -> bool {
+        let previous = self.position.replace(position);
+        self.suppress_until.is_none_or(|until| now >= until)
+            && previous.is_some_and(|previous| previous != position)
+    }
 }
 
 const SCRIPT_POINTER: u32 = u32::MAX - 1;
 // SDL-webOS's Back scancode is outside rust-sdl2's standard Scancode enum.
 // Keycode retains the raw value: SDL_SCANCODE_TO_KEYCODE(SDL_SCANCODE_WEBOS_BACK).
 const WEBOS_BACK_KEYCODE: i32 = (1 << 30) | 482;
+
+/// A relaunch reached the front: earlier failures in a row no longer count.
+fn home_returned() {
+    if std::fs::remove_file(platform::HOME_LIFECYCLE_OFF).is_ok() {
+        eprintln!("Luma lifecycle: a relaunch reached the front again; fallback cleared");
+    }
+}
 
 fn is_back(key: Keycode, webos: bool) -> bool {
     matches!(key, Keycode::Escape | Keycode::AcBack)
@@ -718,6 +808,9 @@ fn run() -> Result<(), String> {
         !options.script.is_empty(),
         options.test_update_version.is_some(),
     );
+    if webos && let Some(directory) = preferences_path.parent() {
+        renderer::set_program_cache(directory.join("shader-cache"));
+    }
     let mut state = State::new(initial_preferences);
     // The TV's own screensaver may already be Luma's clock (screensaver.sh enable).
     state.system_screensaver = webos && platform::system_screensaver();
@@ -750,7 +843,10 @@ fn run() -> Result<(), String> {
         weather_service::Client::new(options.weather_test_server.as_deref())?,
         weather_cache,
     );
-    let updates = update::Worker::new(webos && public_update_checks);
+    let updates = update::Worker::new(
+        webos && public_update_checks,
+        update::reported_path(&preferences_path),
+    );
     let platform = Platform::new(
         webos,
         options.preferences.is_none() && options.test_extra_apps == 0,
@@ -932,6 +1028,12 @@ fn run() -> Result<(), String> {
         )
     });
     let mut wifi_direct_sent = state.preferences.wifi_direct_off;
+    // Ending Nuvio once another app is in front (background_close.rs): its own thread.
+    let background_close = webos.then(|| {
+        background_close::Service::spawn(state.preferences.close_nuvio, platform::BackgroundTv)
+    });
+    let mut close_nuvio_sent = state.preferences.close_nuvio;
+    let mut nuvio_closed = 0;
     // The Stadia pad bridge runs as the helper's own unit, started by the Home takeover's
     // apply; Luma only tells the helper when the setting changes.
     let mut pad_bridge_sent = state.preferences.pad_bridge;
@@ -983,121 +1085,122 @@ fn run() -> Result<(), String> {
     #[cfg(not(all(feature = "webos", target_os = "linux", target_arch = "arm")))]
     let (lifecycle_event, end_registration): (Option<u32>, Option<EndRegistration>) = (None, None);
     #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
-    let (lifecycle_event, end_registration): (Option<u32>, Option<EndRegistration>) = if webos
-        && options.webos_home
-    {
-        let subsystem = sdl.event()?;
-        // SAFETY: registers one SDL user event type before any are pushed.
-        let event_type = unsafe { subsystem.register_event()? };
-        let pusher = move |sender: sdl2::event::EventSender| {
-            move |lifecycle: platform::Lifecycle| {
-                let code = match lifecycle {
-                    platform::Lifecycle::Relaunch => 1,
-                    platform::Lifecycle::Close => 2,
-                };
-                let _ = sender.push_event(Event::User {
-                    timestamp: 0,
-                    window_id: 0,
-                    type_: event_type,
-                    code,
-                    data1: std::ptr::null_mut(),
-                    data2: std::ptr::null_mut(),
-                });
-            }
-        };
-        // SAFETY: geteuid has no preconditions.
-        let as_root = unsafe { libc::geteuid() } == 0;
-        if platform::runs_as_lg_home() {
-            // In place of LG's Home executable (webOS 5/6), LG's role is bound to that path,
-            // so Luma registers through lifecycle v2 on its own connection.
-            let push = pusher(subsystem.event_sender());
-            let watchdog = relaunch_watchdog.clone();
-            luna::subscribe(
-                Some(platform::home_id()),
-                "luna://com.webos.applicationManager/registerApp",
-                &serde_json::json!({"id": platform::home_id()}),
-                // sam answers "registered" at once; without it sam would end Home later.
-                Duration::from_secs(10),
-                move |message| {
-                    eprintln!("Luma lifecycle: {message}");
-                    let refused = message
-                        .get("returnValue")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(false);
-                    match platform::Lifecycle::from_reply(&message) {
-                        Some(lifecycle) => {
+    let (lifecycle_event, end_registration): (Option<u32>, Option<EndRegistration>) =
+        if webos && options.webos_home {
+            let subsystem = sdl.event()?;
+            // SAFETY: registers one SDL user event type before any are pushed.
+            let event_type = unsafe { subsystem.register_event()? };
+            let pusher = move |sender: sdl2::event::EventSender| {
+                move |lifecycle: platform::Lifecycle| {
+                    let code = match lifecycle {
+                        platform::Lifecycle::Relaunch => 1,
+                        platform::Lifecycle::Close => 2,
+                    };
+                    let _ = sender.push_event(Event::User {
+                        timestamp: 0,
+                        window_id: 0,
+                        type_: event_type,
+                        code,
+                        data1: std::ptr::null_mut(),
+                        data2: std::ptr::null_mut(),
+                    });
+                }
+            };
+            // SAFETY: geteuid has no preconditions.
+            let as_root = unsafe { libc::geteuid() } == 0;
+            if platform::runs_as_lg_home() {
+                // In place of LG's Home executable (webOS 5/6), LG's role is bound to that path,
+                // so Luma registers through lifecycle v2 on its own connection.
+                let push = pusher(subsystem.event_sender());
+                let watchdog = relaunch_watchdog.clone();
+                luna::subscribe(
+                    Some(platform::home_id()),
+                    "luna://com.webos.applicationManager/registerApp",
+                    &serde_json::json!({"id": platform::home_id()}),
+                    // sam answers "registered" at once; without it sam would end Home later.
+                    Duration::from_secs(10),
+                    move |message| {
+                        eprintln!("Luma lifecycle: {message}");
+                        let refused = message
+                            .get("returnValue")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(false);
+                        match platform::Lifecycle::from_reply(&message) {
+                            Some(lifecycle) => {
+                                if matches!(lifecycle, platform::Lifecycle::Relaunch) {
+                                    watchdog.received();
+                                }
+                                push(lifecycle)
+                            }
+                            // Registration lost (e.g. sam restarted): quit, so sam starts Home
+                            // afresh.
+                            None if refused => push(platform::Lifecycle::Close),
+                            None => {}
+                        }
+                    },
+                )?;
+                (Some(event_type), None)
+            } else if !as_root {
+                (None, None)
+            } else if let Some(why) = std::path::Path::new(platform::HOME_LIFECYCLE_OFF)
+                .exists()
+                .then(|| std::fs::read_to_string(platform::HOME_LIFECYCLE_OFF).unwrap_or_default())
+                .filter(|why| !platform::HomeFallback::may_register(why, platform::unix_time()))
+            {
+                eprintln!(
+                    "Luma lifecycle: {} holds {}; Home stays unregistered for now",
+                    platform::HOME_LIFECYCLE_OFF,
+                    why.trim()
+                );
+                (None, None)
+            } else {
+                // A staged Home manifest (webOS 10/11) runs Luma's own executable as root under
+                // LG's app-ID based Home role, which Luma's connection cannot claim. Hold the
+                // registration as that app through `luna-send -a`; sam then expects lifecycle v1.
+                // This does not wait for sam: until it answers, Home is simply unregistered.
+                let push = pusher(subsystem.event_sender());
+                let close = pusher(subsystem.event_sender());
+                let watchdog = relaunch_watchdog.clone();
+                match luna::subscribe_as_app(
+                    platform::home_id(),
+                    "luna://com.webos.applicationManager/registerNativeApp",
+                    &serde_json::json!({}),
+                    Duration::from_secs(10),
+                    move |message| {
+                        eprintln!("Luma lifecycle: {message}");
+                        if let Some(lifecycle) = platform::Lifecycle::from_reply(&message) {
                             if matches!(lifecycle, platform::Lifecycle::Relaunch) {
                                 watchdog.received();
                             }
-                            push(lifecycle)
+                            push(lifecycle);
                         }
-                        // Registration lost (e.g. sam restarted): quit, so sam starts Home
-                        // afresh.
-                        None if refused => push(platform::Lifecycle::Close),
-                        None => {}
-                    }
-                },
-            )?;
-            (Some(event_type), None)
-        } else if !as_root {
-            (None, None)
-        } else if std::path::Path::new(platform::HOME_LIFECYCLE_OFF).exists() {
-            eprintln!(
-                "Luma lifecycle: {} exists ({}); Home stays unregistered until the next cold boot or update",
-                platform::HOME_LIFECYCLE_OFF,
-                std::fs::read_to_string(platform::HOME_LIFECYCLE_OFF)
-                    .ok()
-                    .map(|why| why.trim().to_owned())
-                    .filter(|why| !why.is_empty())
-                    .unwrap_or_else(|| "set by an earlier version".into())
-            );
-            (None, None)
-        } else {
-            // A staged Home manifest (webOS 10/11) runs Luma's own executable as root under
-            // LG's app-ID based Home role, which Luma's connection cannot claim. Hold the
-            // registration as that app through `luna-send -a`; sam then expects lifecycle v1.
-            // This does not wait for sam: until it answers, Home is simply unregistered.
-            let push = pusher(subsystem.event_sender());
-            let close = pusher(subsystem.event_sender());
-            let watchdog = relaunch_watchdog.clone();
-            match luna::subscribe_as_app(
-                platform::home_id(),
-                "luna://com.webos.applicationManager/registerNativeApp",
-                &serde_json::json!({}),
-                Duration::from_secs(10),
-                move |message| {
-                    eprintln!("Luma lifecycle: {message}");
-                    if let Some(lifecycle) = platform::Lifecycle::from_reply(&message) {
-                        if matches!(lifecycle, platform::Lifecycle::Relaunch) {
-                            watchdog.received();
+                    },
+                    // A registration sam had accepted is gone: quit, so sam starts Home afresh.
+                    // Never accepted: stay, unregistered, as before.
+                    move |registered| {
+                        if registered {
+                            close(platform::Lifecycle::Close);
                         }
-                        push(lifecycle);
+                    },
+                ) {
+                    Ok(subscription) => (
+                        Some(event_type),
+                        Some(Box::new(move || subscription.end()) as EndRegistration),
+                    ),
+                    Err(error) => {
+                        eprintln!("Luma lifecycle: {error}; Home stays unregistered");
+                        (None, None)
                     }
-                },
-                // A registration sam had accepted is gone: quit, so sam starts Home afresh.
-                // Never accepted: stay, unregistered, as before.
-                move |registered| {
-                    if registered {
-                        close(platform::Lifecycle::Close);
-                    }
-                },
-            ) {
-                Ok(subscription) => (
-                    Some(event_type),
-                    Some(Box::new(move || subscription.end()) as EndRegistration),
-                ),
-                Err(error) => {
-                    eprintln!("Luma lifecycle: {error}; Home stays unregistered");
-                    (None, None)
                 }
             }
-        }
-    } else {
-        (None, None)
-    };
+        } else {
+            (None, None)
+        };
     // Whether a staged Home's relaunch reached the front; see platform::ForegroundCheck.
     let mut foreground = platform::ForegroundCheck::default();
     let mut focused = true;
+    let mut pointer_motion = PointerMotion::default();
+    pointer_motion.reset(Instant::now());
     let mut press: Option<Press> = None;
     // The pointer's last logical position, for picking up a card by holding it.
     let mut pointer_at: Option<(f32, f32)> = None;
@@ -1398,7 +1501,9 @@ fn run() -> Result<(), String> {
             // Remote keys only reach the focused surface.
             if matches!(event, Event::KeyDown { .. } | Event::KeyUp { .. }) {
                 focused = true;
-                foreground.confirmed();
+                if foreground.confirmed() {
+                    home_returned();
+                }
             }
             // Input is timed until the frame that shows it is presented (frame statistics).
             if matches!(
@@ -1452,6 +1557,7 @@ fn run() -> Result<(), String> {
                         // The same process comes back: the main screen, with the focused card
                         // kept, drawn complete at once.
                         pending = state.relaunch();
+                        pointer_motion.reset(Instant::now());
                         damage_tracker.reset();
                         renderer.complete_next_frame();
                         // A staged Home must come forward itself. If it does not, its
@@ -1488,6 +1594,7 @@ fn run() -> Result<(), String> {
                         tile_editor_service.set_active(false, &[]);
                         visible = false;
                         focused = false;
+                        pointer_motion.reset(Instant::now());
                         if let Some(launch) = &mut hidden_launch {
                             launch.focus_lost(Instant::now());
                         }
@@ -1511,6 +1618,7 @@ fn run() -> Result<(), String> {
                             tile_editor_service.set_active(false, &[]);
                         }
                         focused = false;
+                        pointer_motion.reset(Instant::now());
                         if let Some(launch) = &mut hidden_launch {
                             launch.focus_lost(Instant::now());
                         }
@@ -1529,8 +1637,13 @@ fn run() -> Result<(), String> {
                         }
                         // Shown and Restored can come from SDL itself; only focus confirms.
                         if matches!(win_event, WindowEvent::FocusGained) {
+                            if !focused {
+                                pointer_motion.reset(Instant::now());
+                            }
                             focused = true;
-                            foreground.confirmed();
+                            if foreground.confirmed() {
+                                home_returned();
+                            }
                         }
                         // After time out of sight (hours, or a standby) the first frame is
                         // drawn complete: no partial damage against an old back buffer.
@@ -1580,6 +1693,7 @@ fn run() -> Result<(), String> {
                                 press = None;
                                 back_button.cancel();
                                 pending = state.return_home();
+                                pointer_motion.reset(Instant::now());
                             }
                         }
                         _ if native_hold => {
@@ -1613,12 +1727,14 @@ fn run() -> Result<(), String> {
                             pending = state.finish_text_input();
                         }
                         Keycode::Return | Keycode::KpEnter if !repeat => {
-                            press = Some(Press {
-                                target: state.focus.clone(),
-                                start: Instant::now(),
-                                held: false,
-                                pointer: false,
-                            });
+                            // The Magic Remote may send Return alongside the wheel click: it
+                            // does not replace that press, unless its release was lost.
+                            if press.as_ref().is_some_and(|p| p.pointer && p.held) {
+                                press = None;
+                            }
+                            if press.as_ref().is_none_or(|p| !p.pointer) {
+                                press = Some(Press::new(state.focus.clone(), false));
+                            }
                         }
                         Keycode::Backspace if state.text_input_active() => state.delete(),
                         Keycode::Backspace if !repeat => {
@@ -1659,8 +1775,8 @@ fn run() -> Result<(), String> {
                     keycode: Some(Keycode::Return | Keycode::KpEnter),
                     ..
                 } => {
-                    if let Some(held) = press.take()
-                        && !held.pointer
+                    // Never takes a pointer click.
+                    if let Some(held) = Press::release(&mut press, false)
                         && !held.held
                         && held.target == state.focus
                     {
@@ -1676,6 +1792,10 @@ fn run() -> Result<(), String> {
                 }
                 Event::MouseMotion { x, y, .. }
                     if state.moving.is_none()
+                        && (!webos
+                            || (pointer_motion.accept((x, y), Instant::now())
+                                && focused
+                                && visible))
                         && !matches!(state.overlay, Some(Overlay::SystemKeyboard)) =>
                 {
                     pointer_at = pointer_position(&window, x, y);
@@ -1684,8 +1804,8 @@ fn run() -> Result<(), String> {
                         state.pointer_focus(target);
                     }
                     if press
-                        .as_ref()
-                        .is_some_and(|p| p.pointer && hovered.as_ref() != Some(&p.target))
+                        .as_mut()
+                        .is_some_and(|p| !p.pointer_motion(hovered.as_ref(), Instant::now()))
                     {
                         press = None;
                     }
@@ -1721,12 +1841,7 @@ fn run() -> Result<(), String> {
                             state.options();
                             press = None;
                         } else if mouse_btn == MouseButton::Left {
-                            press = Some(Press {
-                                target: state.focus.clone(),
-                                start: Instant::now(),
-                                held: false,
-                                pointer: true,
-                            });
+                            press = Some(Press::new(state.focus.clone(), true));
                         }
                     } else if mouse_btn == MouseButton::Left {
                         press = None;
@@ -1746,23 +1861,24 @@ fn run() -> Result<(), String> {
                     x,
                     y,
                     ..
-                } => match press.take() {
-                    Some(held)
-                        if held.pointer
-                            && !held.held
+                } => {
+                    if let Some(held) = Press::release(&mut press, true) {
+                        if !held.held
+                            && !held.gap_expired(Instant::now())
                             && hit(&scene.controls, &window, x, y, &state).as_ref()
-                                == Some(&held.target) =>
-                    {
-                        pending = state.activate()
-                    }
-                    None if scene.modal.is_some_and(|rect| {
-                        pointer_position(&window, x, y).is_some_and(|(x, y)| !rect.contains(x, y))
-                    }) =>
+                                == Some(&held.target)
+                        {
+                            pending = state.activate()
+                        }
+                    } else if press.is_none()
+                        && scene.modal.is_some_and(|rect| {
+                            pointer_position(&window, x, y)
+                                .is_some_and(|(x, y)| !rect.contains(x, y))
+                        })
                     {
                         pending = state.back()
                     }
-                    _ => {}
-                },
+                }
                 Event::MouseWheel { x, y, .. } if state.recents_open() => {
                     press = None;
                     let delta = if x != 0 { x } else { -y };
@@ -1876,9 +1992,14 @@ fn run() -> Result<(), String> {
         if press.is_none() {
             hold_prepared = false;
         }
+        let press_now = Instant::now();
+        if press.as_ref().is_some_and(|p| p.gap_expired(press_now)) {
+            press = None;
+            state.pressed = None;
+            state.dirty = true;
+        }
         if let Some(held) = &mut press
-            && !held.held
-            && held.start.elapsed() >= Duration::from_millis(600)
+            && held.hold_ready(press_now)
         {
             held.held = true;
             state.pressed = None;
@@ -2205,6 +2326,24 @@ fn run() -> Result<(), String> {
                 );
             }
         }
+        if let Some(service) = &background_close {
+            if close_nuvio_sent != state.preferences.close_nuvio {
+                close_nuvio_sent = state.preferences.close_nuvio;
+                service.set_enabled(close_nuvio_sent);
+            }
+            while let Ok(closing) = service.receiver.try_recv() {
+                if closing.closed > nuvio_closed {
+                    nuvio_closed = closing.closed;
+                    evidence
+                        .closed_by_luma
+                        .insert(background_close::NUVIO.to_owned());
+                }
+                diagnostics_writer.section(
+                    "background_close",
+                    serde_json::to_value(&closing).unwrap_or_default(),
+                );
+            }
+        }
         if let Some(service) = &gamepad_service {
             service.set_enabled(state.preferences.gamepad_repair);
             let mut changed = false;
@@ -2467,15 +2606,17 @@ fn run() -> Result<(), String> {
                     "Luma lifecycle: a relaunch did not bring Luma to the front; creating {}",
                     platform::HOME_LIFECYCLE_OFF
                 );
-                // A latch for this boot: the next home.sh apply (cold boot, update) clears it.
-                let why = format!(
-                    "{}: a relaunch did not bring Luma {} to the front within 3 s\n",
-                    OffsetDateTime::now_utc()
-                        .format(&time::format_description::well_known::Rfc3339)
-                        .unwrap_or_default(),
-                    env!("CARGO_PKG_VERSION")
-                );
-                if let Err(error) = std::fs::write(platform::HOME_LIFECYCLE_OFF, why) {
+                // Tried again after a while (HomeFallback); a home.sh apply (cold boot, update)
+                // clears it too.
+                let previous = std::path::Path::new(platform::HOME_LIFECYCLE_OFF)
+                    .exists()
+                    .then(|| {
+                        std::fs::read_to_string(platform::HOME_LIFECYCLE_OFF).unwrap_or_default()
+                    });
+                let marker =
+                    platform::HomeFallback::after(previous.as_deref(), platform::unix_time());
+                let text = serde_json::to_string(&marker).unwrap_or_default();
+                if let Err(error) = std::fs::write(platform::HOME_LIFECYCLE_OFF, text) {
                     eprintln!("Luma lifecycle: {error}");
                 }
             } else {

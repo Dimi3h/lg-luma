@@ -334,6 +334,13 @@ Share listening off** (on by default) keeps that listening switched off, and swi
 when you turn the setting off (only if Luma switched it off). While it is off, Miracast devices may
 not find the TV; AirPlay is not affected. Measured on an LG OLED55B46LA (webOS 25) only.
 
+### Close Nuvio in the background
+
+Nuvio Legacy keeps working at full speed after you switch to another app, which slows the whole TV
+down. **Settings → System → Close Nuvio in the background** (on by default) ends it about half a
+minute after you open another app. Going Home does not close it, nor does opening LG's settings over
+it. It starts afresh the next time you open it. Measured on an LG OLED55B46LA (webOS 25) only.
+
 ## Development
 
 ### Setup & Building

@@ -62,12 +62,73 @@ pub fn runs_as_lg_home() -> bool {
 
 /// While this file exists, a staged Home (webOS 10/11) does not register with sam and is
 /// restarted per Home key as before. Luma creates it when a relaunch did not bring it to the
-/// front; delete it to try registering again.
+/// front (`HomeFallback`), and tries registering again after a while.
 #[cfg_attr(
     not(all(feature = "webos", target_os = "linux", target_arch = "arm")),
     allow(dead_code)
 )]
 pub const HOME_LIFECYCLE_OFF: &str = "/var/lib/luma-home/no-lifecycle";
+
+/// What `HOME_LIFECYCLE_OFF` holds. One slow return to the front (seen right after the TV woke
+/// from its screensaver) must not keep the slow restart per Home press until the next cold boot,
+/// which a TV on standby may not see for weeks; a registration that keeps failing must not leave
+/// the Home key dead either, so the wait grows and the third failure in a row stays.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HomeFallback {
+    /// Failures in a row; a relaunch that does reach the front removes the file.
+    pub failures: u32,
+    /// Unix time of the last one.
+    pub at: u64,
+    pub version: String,
+}
+
+impl HomeFallback {
+    /// The next marker after a failure now, given the file's contents.
+    pub fn after(previous: Option<&str>, now: u64) -> Self {
+        let failures = match previous {
+            None => 0,
+            Some(text) => serde_json::from_str::<Self>(text).map_or(1, |last| last.failures),
+        };
+        Self {
+            failures: failures.saturating_add(1),
+            at: now,
+            version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+
+    /// How long Home stays unregistered after this many failures in a row; None: until the next
+    /// cold boot or update.
+    #[cfg_attr(
+        not(all(feature = "webos", target_os = "linux", target_arch = "arm")),
+        allow(dead_code)
+    )]
+    pub fn wait(failures: u32) -> Option<u64> {
+        match failures {
+            0 | 1 => Some(5 * 60),
+            2 => Some(30 * 60),
+            _ => None,
+        }
+    }
+
+    /// Whether the file's contents allow registering now. Anything unreadable keeps the
+    /// fallback, which always works.
+    #[cfg_attr(
+        not(all(feature = "webos", target_os = "linux", target_arch = "arm")),
+        allow(dead_code)
+    )]
+    pub fn may_register(text: &str, now: u64) -> bool {
+        serde_json::from_str::<Self>(text).is_ok_and(|last| {
+            // A clock that went back (now before the failure) counts as waited.
+            Self::wait(last.failures).is_some_and(|wait| now < last.at || now - last.at >= wait)
+        })
+    }
+}
+
+pub fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}
 
 /// Whether a relaunch actually brought a staged Home (webOS 10/11) to the front. Only the
 /// compositor's focus or remote input counts: SDL_ShowWindow emits Shown by itself, so Shown
@@ -87,9 +148,10 @@ impl ForegroundCheck {
         }
     }
 
-    /// The compositor focused Luma, or remote input reached it.
-    pub fn confirmed(&mut self) {
-        self.deadline = None;
+    /// The compositor focused Luma, or remote input reached it. Returns whether a relaunch was
+    /// waiting for that.
+    pub fn confirmed(&mut self) -> bool {
+        self.deadline.take().is_some()
     }
 
     /// Whether a pending relaunch has failed by `now`. Reports each failure once.
@@ -521,6 +583,39 @@ impl crate::wifi_direct::P2p for WifiTv {
 
     fn foreground(&self) -> Option<String> {
         foreground()
+    }
+}
+
+/// The background watcher's access to the TV (see background_close.rs).
+pub struct BackgroundTv;
+
+impl crate::background_close::Tv for BackgroundTv {
+    fn front(&self) -> Result<crate::background_close::Front, String> {
+        call(
+            "luna://com.webos.applicationManager/getForegroundAppInfo",
+            json!({"extraInfo": true}),
+        )
+        .map(|reply| crate::background_close::Front::from_reply(&reply))
+    }
+
+    fn active(&self) -> Result<bool, String> {
+        call(
+            "luna://com.webos.service.tvpower/power/getPowerState",
+            json!({}),
+        )
+        .map(|reply| reply["state"] == "Active")
+    }
+
+    fn running(&self) -> Result<bool, String> {
+        running_apps().map(|apps| apps.iter().any(|id| id == crate::background_close::NUVIO))
+    }
+
+    fn close(&self) -> Result<(), String> {
+        call(
+            "luna://com.webos.applicationManager/closeByAppId",
+            json!({"id": crate::background_close::NUVIO}),
+        )
+        .map(|_| ())
     }
 }
 

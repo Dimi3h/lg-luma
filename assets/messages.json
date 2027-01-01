@@ -1018,5 +1018,13 @@
   "wifiDirectOffDetail": {
     "en": "Keeps Wi-Fi on your network (less stutter); Miracast may not work, AirPlay does",
     "nl": "Wifi blijft op je netwerk (minder haperen); Miracast werkt mogelijk niet, AirPlay wel"
+  },
+  "closeNuvio": {
+    "en": "Close Nuvio in the background",
+    "nl": "Nuvio op de achtergrond afsluiten"
+  },
+  "closeNuvioDetail": {
+    "en": "Ends it about half a minute after you open another app, as it slows the TV down",
+    "nl": "Stopt ongeveer een halve minuut nadat je een andere app opent; het vertraagt de tv"
   }
 }
