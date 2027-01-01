@@ -191,11 +191,13 @@ fn wait_for_sam(system: &impl System) -> Result<()> {
 }
 
 /// Writes `bytes` unless the file already holds them (the stage is rewritten at every boot).
-fn update(system: &impl System, path: &str, bytes: &[u8], mode: u32) -> Result<bool> {
+fn update(system: &impl System, path: &str, bytes: &[u8]) -> Result<bool> {
     if system::read(system, path, LIMIT).ok().as_deref() == Some(bytes) {
+        // An earlier update may have left it private (umask 077): the page runs as another user.
+        system::make_public(system, path, 0o644)?;
         return Ok(false);
     }
-    system::write(system, path, bytes, mode)?;
+    system::write_public(system, path, bytes)?;
     Ok(true)
 }
 
@@ -208,7 +210,7 @@ fn stage(system: &impl System, config: &Config) -> Result<()> {
     if system::exists(system, page.join(PAGE[0])) {
         for name in PAGE {
             let bytes = system::read(system, page.join(name), LIMIT)?;
-            update(system, &format!("{STAGE}/{name}"), &bytes, 0o644)?;
+            update(system, &format!("{STAGE}/{name}"), &bytes)?;
         }
     } else if !system::exists(system, format!("{STAGE}/{}", PAGE[0])) {
         return Err("Luma's screensaver page is not installed".into());
@@ -229,7 +231,7 @@ fn stage(system: &impl System, config: &Config) -> Result<()> {
             )
             .map_err(|_| "No icon for the staged screensaver app".to_string())?,
         };
-        update(system, &icon, &bytes, 0o644)?;
+        update(system, &icon, &bytes)?;
     }
     let manifest = manifest(&config.stock);
     update(
@@ -238,13 +240,11 @@ fn stage(system: &impl System, config: &Config) -> Result<()> {
         serde_json::to_string_pretty(&manifest)
             .map_err(|e| e.to_string())?
             .as_bytes(),
-        0o644,
     )?;
     update(
         system,
         &format!("{STAGE}/.luma-screensaver"),
         format!("{APP}\n").as_bytes(),
-        0o644,
     )?;
     Ok(())
 }

@@ -2547,6 +2547,12 @@ impl State {
                         self.dirty = true;
                         return vec![Effect::Save];
                     }
+                    // Close Nuvio in the background: the main loop tells the watcher thread.
+                    22 => {
+                        self.preferences.close_nuvio = !self.preferences.close_nuvio;
+                        self.dirty = true;
+                        return vec![Effect::Save];
+                    }
                     17 => {
                         self.subpage = Some(Subpage::Preload);
                         self.scroll = 0.;

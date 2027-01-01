@@ -1019,8 +1019,11 @@ handling as v2.
   `Restored` do not count, because `SDL_ShowWindow` emits `Shown` itself whether or not the raise
   reached the screen. Without confirmation, Luma assumes it cannot bring itself forward on this
   firmware: it creates `/var/lib/luma-home/no-lifecycle` and ends the registration, which quits
-  it, so SAM starts Home afresh. While that file exists, Luma does not register and Home behaves
-  as before. Delete it to try again.
+  it, so SAM starts Home afresh. The file (`platform::HomeFallback`) counts failures in a row: Luma
+  starts afresh per Home press for 5 minutes after the first and 30 after the second, then
+  registers again; the third stays until the next `home.sh apply`. A relaunch that reaches the
+  front removes the file. On 1 January 2027 one return right after the TV's screensaver missed the
+  3 s (`Restored` without `FocusGained`) and kept a TV on standby on the slow path for hours.
 - A setup error after the child started (e.g. a thread cannot be created) kills and reaps the
   child before returning the error, so no registration is left behind while Luma keeps running.
 - stderr goes to `/tmp/luma-home.log` in this mode too. Replies are logged as
@@ -1049,8 +1052,8 @@ over the running Home (the old process could not come forward), and nothing ever
 Luma stayed unregistered through cold boots, an update and a re-enable. Now:
 
 - the latch records when and why it was set, and every `home.sh apply` (cold-boot hook,
-  self-updater, enable) clears it and logs that, so registration is tried again after at most one
-  boot; while it exists, `/tmp/luma-home.log` says why;
+  self-updater, enable) clears it and logs that; Luma also tries again by itself after a while
+  (above); while it exists, `/tmp/luma-home.log` shows its contents;
 - `/tmp/luma-home.log` is appended (rotated at 256 KiB) with a start line per process, so a Home
   that SAM restarted no longer erases why the previous one ended;
 - every `apply` writes the staged manifest from the installed package when it differs (SAM
@@ -1361,6 +1364,34 @@ Not verified: whether the disabled state survives a reboot or a suspend (`listen
 shows it), whether LG's miracast daemon (`/usr/sbin/miracast`) enables it again by itself
 (`disabled_again` counts it), whether `p2p/getstate` accepts a subscription, and whether Luma's
 own identity may call `p2p/*`.
+
+### Close Nuvio in the background
+
+Settings › System › Close Nuvio in the background (`close_nuvio`, on by default) ends Nuvio Legacy
+(`space.nuvio.native.legacy`, process `nuvio-proto`) once another app is in front. Measured on one
+TV only, an LG OLED55B46LA (webOS 25), with VRT MAX in front and Nuvio in the background:
+
+- Nuvio used 0.9 of a core over 20 s (two `nv-decode` threads and its render thread); the TV
+  swapped in about 3600 and out about 2700 pages a second and `kswapd0` used half a core; CPU
+  pressure ("some avg10") was 55%, and LG's memory manager counted 332 MB usable.
+- After `closeByAppId`: no swapping or `kswapd0` time in 15 s, pressure 8%, 68% idle, 539 MB usable.
+
+How it works (`src/background_close.rs`, its own thread, also while Luma is in the background):
+
+- `getForegroundAppInfo` with `extraInfo` is read every 10 s. Only another app's card window counts;
+  Nuvio anywhere on screen, Home, Luma, overlays (LG's settings) and screensavers start over.
+- After 30 s without a break, Luma asks SAM once whether Nuvio runs. If so it reads the power state
+  (only "Active", never under the screensaver) and the foreground again, then sends `closeByAppId`,
+  at most three times in one stretch. A call that fails never leads to a close.
+- Only this app id is ever closed. Nuvio's web app (`space.nuvio.webos`) was not measured and is
+  left alone. An app in the user's preload list is still preloaded: listing Nuvio Legacy there
+  starts it again whenever Luma is in front.
+- Diagnostics: a UTC-timestamped `Luma background close:` line in `/tmp/luma-home.log`, and
+  `background_close` in `luma-diagnostics.json`: how often it was closed, when last, and the last
+  error.
+
+Verified on the same TV: Nuvio ended about 40 s after VRT MAX came to the front, VRT MAX stayed open.
+Not verified: switching the setting off on the TV.
 
 ### Stadia controller as Xbox controller
 

@@ -200,5 +200,5 @@ pub(crate) fn stage_splash(system: &impl System, directory: &Path) -> Result<()>
         directory.join("splash.png")
     };
     let bytes = system::read(system, path, 32 * 1024 * 1024)?;
-    system::write(system, "/var/lib/luma-home/app/splash.png", &bytes, 0o644)
+    system::write_public(system, "/var/lib/luma-home/app/splash.png", &bytes)
 }

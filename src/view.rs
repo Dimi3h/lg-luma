@@ -3004,6 +3004,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
             let gamepad_detail = language.t("gamepadRepairDetail");
             let wifi_detail = language.t("wifiDirectOffDetail");
             let pad_detail = language.t("padBridgeDetail");
+            let nuvio_detail = language.t("closeNuvioDetail");
             let mut y = SETTINGS_TOP + 256. + ROW_GAP * 2.;
             for (index, title, icon, value, description, chevron) in [
                 (
@@ -3064,6 +3065,18 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
                         language.t("stateOff")
                     }),
                     Some(pad_detail),
+                    false,
+                ),
+                (
+                    22,
+                    language.t("closeNuvio"),
+                    "gear",
+                    Some(if state.preferences.close_nuvio {
+                        language.t("stateOn")
+                    } else {
+                        language.t("stateOff")
+                    }),
+                    Some(nuvio_detail),
                     false,
                 ),
                 (5, language.t("quitApp"), "power", None, None, false),

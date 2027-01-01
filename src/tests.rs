@@ -1140,7 +1140,7 @@ fn system_category_owns_refresh_and_quit_and_restores_sidebar_focus() {
     assert_eq!(state.focus, Target::Setting(3));
     assert_eq!(state.activate(), vec![Effect::Reload]);
     state.direction(Direction::Down, &controls(&state));
-    // Memory compression, Bluetooth repair, Screen Share, Stadia as Xbox, then Quit.
+    // Memory compression, Bluetooth repair, Screen Share, Stadia as Xbox, Nuvio, then Quit.
     assert_eq!(state.focus, Target::Setting(18));
     state.direction(Direction::Down, &controls(&state));
     assert_eq!(state.focus, Target::Setting(19));
@@ -1148,6 +1148,8 @@ fn system_category_owns_refresh_and_quit_and_restores_sidebar_focus() {
     assert_eq!(state.focus, Target::Setting(20));
     state.direction(Direction::Down, &controls(&state));
     assert_eq!(state.focus, Target::Setting(21));
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.focus, Target::Setting(22));
     state.direction(Direction::Down, &controls(&state));
     assert_eq!(state.focus, Target::Setting(5));
     assert_eq!(state.activate(), vec![Effect::Quit]);
@@ -5362,6 +5364,231 @@ fn the_stadia_pad_bridge_is_a_system_setting_on_by_default() {
     assert!(!state.preferences.pad_bridge);
     let loaded: Preferences = serde_json::from_value(json!({})).unwrap();
     assert!(loaded.pad_bridge);
+}
+
+#[test]
+fn a_failed_home_return_is_tried_again_but_not_forever() {
+    use crate::platform::HomeFallback;
+    let text = |marker: &HomeFallback| serde_json::to_string(marker).unwrap();
+    let first = HomeFallback::after(None, 1_000);
+    assert_eq!((first.failures, first.at), (1, 1_000));
+    assert!(!HomeFallback::may_register(&text(&first), 1_000));
+    assert!(!HomeFallback::may_register(&text(&first), 1_299));
+    assert!(HomeFallback::may_register(&text(&first), 1_300));
+    // A clock set back does not extend the wait.
+    assert!(HomeFallback::may_register(&text(&first), 10));
+    // Failing again waits longer, and the third time stays until a cold boot or update.
+    let second = HomeFallback::after(Some(&text(&first)), 2_000);
+    assert_eq!(second.failures, 2);
+    assert!(!HomeFallback::may_register(&text(&second), 2_300));
+    assert!(HomeFallback::may_register(&text(&second), 3_800));
+    let third = HomeFallback::after(Some(&text(&second)), 4_000);
+    assert!(!HomeFallback::may_register(&text(&third), u64::MAX));
+    // Markers of earlier versions and damaged ones keep the fallback, and count as one failure.
+    for old in [
+        "",
+        "2027-01-01T15:42:55Z: a relaunch did not bring Luma",
+        "{}",
+    ] {
+        assert!(!HomeFallback::may_register(old, u64::MAX), "{old}");
+        assert_eq!(HomeFallback::after(Some(old), 1).failures, 2);
+    }
+}
+
+#[test]
+fn pointer_presses_survive_short_gaps_and_hold_later_than_ok() {
+    use crate::Press;
+    use std::time::{Duration, Instant};
+    let target = Target::App("netflix".into());
+    let ms = Duration::from_millis;
+    let ok = Press::new(target.clone(), false);
+    assert!(!ok.hold_ready(ok.start + ms(599)));
+    assert!(ok.hold_ready(ok.start + ms(600)));
+    let mut press = Press::new(target.clone(), true);
+    let now = press.start + ms(1100);
+    assert!(!press.hold_ready(now - ms(1)));
+    assert!(press.hold_ready(now));
+    // Off every control: no hold, and the press ends after the grace time without more motion.
+    assert!(press.pointer_motion(None, now));
+    assert!(!press.hold_ready(now));
+    assert!(press.pointer_motion(None, now + ms(100)));
+    assert!(press.gap_expired(now + Press::POINTER_GAP_GRACE));
+    assert!(!press.pointer_motion(Some(&target), now + Press::POINTER_GAP_GRACE));
+    // Back on the same control in time keeps it; another control ends it.
+    let mut press = Press::new(target.clone(), true);
+    let now = Instant::now();
+    assert!(press.pointer_motion(None, now));
+    assert!(press.pointer_motion(Some(&target), now + ms(100)));
+    assert!(!press.gap_expired(now + ms(1000)));
+    assert!(!press.pointer_motion(Some(&Target::App("amazon".into())), now + ms(110)));
+    // OK and the pointer never complete each other's press.
+    let mut press = Some(Press::new(target, true));
+    assert!(Press::release(&mut press, false).is_none());
+    assert!(press.is_some());
+    assert!(Press::release(&mut press, true).is_some());
+    assert!(press.is_none());
+}
+
+#[test]
+fn a_restored_pointer_position_does_not_take_the_focus() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let after = now + crate::PointerMotion::GRACE;
+    let mut motion = crate::PointerMotion::default();
+    motion.reset(now);
+    // Still moving while Luma comes to the front.
+    for step in 0..5 {
+        assert!(!motion.accept((100 + step, 50), now + Duration::from_millis(100)));
+    }
+    // After the grace time the same position does nothing; a movement does.
+    assert!(!motion.accept((104, 50), after));
+    assert!(motion.accept((105, 50), after));
+    // The first position after a reset is only the baseline, however late it comes.
+    motion.reset(now);
+    assert!(!motion.accept((900, 400), after));
+    assert!(motion.accept((901, 400), after));
+}
+
+#[test]
+fn closing_nuvio_is_a_system_setting_on_by_default() {
+    let mut state = ready();
+    assert!(state.preferences.close_nuvio);
+    state.open(Page::Settings);
+    state.section = crate::state::SYSTEM_SECTION;
+    assert!(scene(&state).draw.iter().any(|d| matches!(d,
+        crate::renderer::Draw::Text(t, ..) if t == "Close Nuvio in the background")));
+    state.focus = Target::Setting(22);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert!(!state.preferences.close_nuvio);
+    let loaded: Preferences = serde_json::from_value(json!({})).unwrap();
+    assert!(loaded.close_nuvio);
+}
+
+#[test]
+fn only_another_apps_card_window_counts_as_in_front_of_nuvio() {
+    use crate::background_close::{Front, NUVIO};
+    let front = |windows: &[(&str, &str)]| {
+        let windows: Vec<_> = windows
+            .iter()
+            .map(|(id, kind)| json!({"appId": id, "windowType": format!("_WEBOS_WINDOW_TYPE_{kind}")}))
+            .collect();
+        Front::from_reply(&json!({"returnValue": true, "foregroundAppInfo": windows}))
+    };
+    assert_eq!(front(&[("be.vrt.vrtmax", "CARD")]), Front::Other);
+    assert_eq!(front(&[("com.webos.app.hdmi1", "CARD")]), Front::Other);
+    assert_eq!(
+        front(&[("com.palm.app.settings", "OVERLAY"), ("netflix", "CARD")]),
+        Front::Other
+    );
+    for leave in [
+        &[(NUVIO, "CARD")][..],
+        &[("com.palm.app.settings", "OVERLAY"), (NUVIO, "CARD")],
+        &[("com.palm.app.settings", "OVERLAY")],
+        &[("com.webos.app.screensaver", "SCREENSAVER")],
+        &[("com.webos.app.home", "CARD")],
+        &[("com.ecklf.luma", "CARD")],
+        &[("", "CARD")],
+        &[],
+    ] {
+        assert_eq!(front(leave), Front::Leave, "{leave:?}");
+    }
+    assert_eq!(Front::from_reply(&json!({})), Front::Leave);
+}
+
+struct FakeBackground {
+    front: std::cell::Cell<crate::background_close::Front>,
+    active: std::cell::Cell<bool>,
+    running: std::cell::Cell<bool>,
+    ends: std::cell::Cell<bool>,
+    fails: std::cell::Cell<bool>,
+    closes: std::cell::Cell<u32>,
+}
+
+impl crate::background_close::Tv for FakeBackground {
+    fn front(&self) -> Result<crate::background_close::Front, String> {
+        if self.fails.get() {
+            return Err("denied".into());
+        }
+        Ok(self.front.get())
+    }
+    fn active(&self) -> Result<bool, String> {
+        Ok(self.active.get())
+    }
+    fn running(&self) -> Result<bool, String> {
+        Ok(self.running.get())
+    }
+    fn close(&self) -> Result<(), String> {
+        self.closes.set(self.closes.get() + 1);
+        if self.ends.get() {
+            self.running.set(false);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn nuvio_is_closed_only_after_another_app_stayed_in_front() {
+    use crate::background_close::{Front, MAX_ATTEMPTS, Watcher};
+    use std::time::{Duration, Instant};
+    let tv = FakeBackground {
+        front: Front::Leave.into(),
+        active: true.into(),
+        running: true.into(),
+        ends: true.into(),
+        fails: false.into(),
+        closes: 0.into(),
+    };
+    let start = Instant::now();
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    let stamp = || "2027-01-01T20:00:00Z".to_owned();
+    let mut watcher = Watcher::new(true);
+    // Nuvio or Home in front, for however long.
+    watcher.check(&tv, at(0), stamp);
+    watcher.check(&tv, at(1000), stamp);
+    assert_eq!(tv.closes.get(), 0);
+    // Another app, but Nuvio again within the grace time: the count starts over.
+    tv.front.set(Front::Other);
+    watcher.check(&tv, at(1010), stamp);
+    tv.front.set(Front::Leave);
+    watcher.check(&tv, at(1030), stamp);
+    tv.front.set(Front::Other);
+    watcher.check(&tv, at(1040), stamp);
+    watcher.check(&tv, at(1069), stamp);
+    assert_eq!(tv.closes.get(), 0);
+    // Under the screensaver nothing is closed; a failed read closes nothing either.
+    tv.active.set(false);
+    watcher.check(&tv, at(1070), stamp);
+    tv.active.set(true);
+    tv.fails.set(true);
+    watcher.check(&tv, at(1080), stamp);
+    assert_eq!(watcher.evidence.error.as_deref(), Some("denied"));
+    assert_eq!(tv.closes.get(), 0);
+    tv.fails.set(false);
+    watcher.check(&tv, at(1090), stamp);
+    assert_eq!(tv.closes.get(), 1);
+    assert_eq!(watcher.evidence.closed, 0);
+    // Counted once it is really gone, and only once.
+    watcher.check(&tv, at(1100), stamp);
+    watcher.check(&tv, at(1110), stamp);
+    assert_eq!(tv.closes.get(), 1);
+    assert_eq!(watcher.evidence.closed, 1);
+    assert!(watcher.evidence.last_closed.is_some() && watcher.evidence.error.is_none());
+    // An app that does not end is not asked forever.
+    tv.front.set(Front::Leave);
+    watcher.check(&tv, at(1120), stamp);
+    tv.front.set(Front::Other);
+    tv.running.set(true);
+    tv.ends.set(false);
+    for second in (1130..1400).step_by(10) {
+        watcher.check(&tv, at(second), stamp);
+    }
+    assert_eq!(tv.closes.get(), 1 + MAX_ATTEMPTS);
+    assert_eq!(watcher.evidence.closed, 1);
+    // Setting off: nothing is closed.
+    let mut off = Watcher::new(false);
+    off.check(&tv, at(0), stamp);
+    off.check(&tv, at(100), stamp);
+    assert_eq!(tv.closes.get(), 1 + MAX_ATTEMPTS);
 }
 
 #[derive(Default)]

@@ -321,6 +321,8 @@ pub struct Preferences {
     /// Whether Luma disabled Wi-Fi Direct listening, so switching the setting off only enables
     /// it again in that case.
     pub wifi_direct_disabled_by_luma: bool,
+    /// Settings › System › Close Nuvio in the background (background_close.rs).
+    pub close_nuvio: bool,
     #[serde(deserialize_with = "deserialize_appearance")]
     pub appearance: Appearance,
     /// The 24-hour choice as earlier versions saved it: written with every preference file, so
@@ -372,6 +374,7 @@ impl Default for Preferences {
             wifi_direct_off: true,
             pad_bridge: true,
             wifi_direct_disabled_by_luma: false,
+            close_nuvio: true,
             appearance: Appearance::Dark,
             hour_24: false,
             clock_24: None,

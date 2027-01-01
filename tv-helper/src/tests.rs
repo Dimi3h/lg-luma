@@ -649,6 +649,47 @@ fn old_configuration_without_method_or_target_is_readable() {
     assert_eq!(c.extra["futureFlag"], 42);
 }
 #[test]
+#[cfg(unix)]
+fn staged_files_stay_readable_under_the_updaters_umask_and_are_repaired() {
+    use std::os::unix::fs::PermissionsExt;
+    // umask is process-wide, so this test runs alone in a child with the self-updater's mask.
+    const CHILD: &str = "LUMA_TEST_STAGE_UMASK";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 077\nexec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let private = |p: &Path| fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+    let f = Fixture::new();
+    f.put("/etc/starfish-release", b"Rockhopper release 10.3.1");
+    home::dispatch(&f, "enable", Some(DIR), None).unwrap();
+    let stage = f.p("/var/lib/luma-home/app");
+    let files = ["appinfo.json", ".luma-home", "splash.png"].map(|name| stage.join(name));
+    assert_eq!(files.each_ref().map(|file| mode(file)), [0o644; 3]);
+    assert_eq!(mode(&stage), 0o755);
+    assert_eq!(mode(&f.p("/var/lib/luma-home/state.json")), 0o600);
+    // What an earlier version's update left behind is repaired at the next boot or update.
+    private(&files[0]);
+    private(&files[1]);
+    home::dispatch(&f, "apply", None, None).unwrap();
+    assert_eq!(files.each_ref().map(|file| mode(file)), [0o644; 3]);
+    // The same for the screensaver's page, which LG's web runtime reads as another user.
+    let f = screensaver_fixture();
+    screensaver::dispatch(&f, "enable", Some(DIR)).unwrap();
+    let page = f.p(&format!("{}/index.html", screensaver::STAGE));
+    assert_eq!(mode(&page), 0o644);
+    private(&page);
+    screensaver::dispatch(&f, "apply", None).unwrap();
+    assert_eq!(mode(&page), 0o644);
+}
+#[test]
 fn manifest_takeover_rereads_staged_metadata_and_restores_the_stock_manifest() {
     let f = Fixture::new();
     f.put("/etc/starfish-release", b"Rockhopper release 11.2.0");
